@@ -557,3 +557,10 @@ Create a YouTube Downloader focusing on MP3 conversion with multiple quality opt
 
 ### Status
 - Implementation and local verification complete. Pending user permission for `git commit` / `git push` and a live Xiaohongshu URL smoke test after deployment.
+
+## [2026-11-29] MP4 silent audio and TikTok photo posts
+- Need: downloaded MP4 had no sound; TikTok /photo/ links failed with 'Unsupported URL'.
+- RCA: (1) bv*+ba picked Opus audio, which many players cannot play inside MP4; (2) yt-dlp does not support image posts.
+- CAPA: prefer m4a audio and re-encode merged audio to AAC; add gallery-dl fallback (download_tiktok_slideshow) that renders images+music into MP4 via ffmpeg.
+- Verified: offline render with mocked gallery-dl gives h264+AAC, 1080x1920, 9s for 3 images. NOT verified: real TikTok network fetch, real YouTube silent-audio fix.
+

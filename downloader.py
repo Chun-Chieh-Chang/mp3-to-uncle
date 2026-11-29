@@ -8,6 +8,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import uuid
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -672,6 +674,19 @@ def get_video_info(url):
                 "formats": list(VALID_QUALITIES),
             }
     except Exception as e:
+        if _is_tiktok_url(url) and _is_unsupported_url_error(e):
+            # TikTok photo post: handled by the slideshow path at download time.
+            return {
+                "success": True,
+                "media_type": "video",
+                "title": "TikTok 圖文貼文 (將合成為 MP4 投影片)",
+                "thumbnail": "",
+                "duration": "--:--",
+                "duration_seconds": None,
+                "exceeds_limit": False,
+                "max_duration_seconds": MAX_DURATION_SECONDS,
+                "formats": list(VALID_QUALITIES),
+            }
         logger.error(f"Failed to get video info: {e}")
         return {"success": False, "error": _format_ydl_error(e, ydl_logger)}
 
@@ -709,7 +724,13 @@ def download_media(url, mode="mp3", quality="192", progress_hook=None, output_di
         ydl_opts["match_filter"] = _duration_filter
 
     if mode == "mp4":
-        ydl_opts.update({"format": "bv*+ba/b", "merge_output_format": "mp4"})
+        # Prefer AAC (m4a) audio; many players can't decode Opus-in-MP4 (video plays silent).
+        # Merger re-encodes audio to AAC (video stream copied) as a safety net.
+        ydl_opts.update({
+            "format": "bv*[ext=mp4]+ba[ext=m4a]/bv*+ba/b",
+            "merge_output_format": "mp4",
+            "postprocessor_args": {"merger": ["-c:a", "aac", "-b:a", "192k"]},
+        })
         out_ext = "mp4"
     else:
         ydl_opts.update({
@@ -760,8 +781,88 @@ def download_media(url, mode="mp3", quality="192", progress_hook=None, output_di
 
             return {"success": True, "file_path": filename, "title": info.get("title")}
     except Exception as e:
+        if _is_tiktok_url(url) and _is_unsupported_url_error(e):
+            if mode != "mp4":
+                return {"success": False, "error": "TikTok 圖文貼文僅支援 MP4 (投影片) 下載。"}
+            return download_tiktok_slideshow(url, progress_hook=progress_hook, output_dir=target_dir)
         logger.error(f"Download failed: {e}")
         return {"success": False, "error": _format_ydl_error(e, ydl_logger)}
+
+
+TIKTOK_HOST_SUFFIXES = ("tiktok.com", "tiktokv.com")
+TIKTOK_IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp"}
+TIKTOK_AUDIO_EXTS = {".mp3", ".m4a", ".aac", ".opus", ".ogg", ".wav"}
+TIKTOK_SLIDE_SECONDS = 3
+TIKTOK_MAX_IMAGES = 35
+_gallery_dl_lock = threading.Lock()
+
+
+def _is_tiktok_url(url):
+    host = (urllib.parse.urlparse(url).hostname or "").lower()
+    return any(host == s or host.endswith("." + s) for s in TIKTOK_HOST_SUFFIXES)
+
+
+def _is_unsupported_url_error(err):
+    return "unsupported url" in str(err).lower()
+
+
+def _natural_key(path):
+    return [int(t) if t.isdigit() else t for t in re.split(r"(\d+)", path.name)]
+
+
+def download_tiktok_slideshow(url, progress_hook=None, output_dir=None):
+    """TikTok photo post (yt-dlp can't): fetch images+music with gallery-dl, render an MP4 slideshow."""
+    from gallery_dl import config as gdl_config, job as gdl_job
+
+    ensure_ffmpeg()
+    target_dir = Path(output_dir) if output_dir else DOWNLOAD_DIR
+    target_dir.mkdir(parents=True, exist_ok=True)
+    work = Path(tempfile.mkdtemp(prefix="tiktok-", dir=str(target_dir)))
+    try:
+        with _gallery_dl_lock:
+            gdl_config.clear()
+            gdl_config.set(("extractor",), "base-directory", str(work))
+            gdl_config.set(("extractor",), "timeout", 30)
+            proxy = os.environ.get("YTDLP_PROXY", "").strip()
+            if proxy:
+                gdl_config.set(("extractor",), "proxy", proxy)
+            status = gdl_job.DownloadJob(url).run()
+        files = [p for p in work.rglob("*") if p.is_file()]
+        images = sorted((p for p in files if p.suffix.lower() in TIKTOK_IMAGE_EXTS), key=_natural_key)
+        audios = [p for p in files if p.suffix.lower() in TIKTOK_AUDIO_EXTS]
+        if not images:
+            return {"success": False, "error": f"No images found in this TikTok post (gallery-dl status {status})."}
+        images = images[:TIKTOK_MAX_IMAGES]
+        if progress_hook:
+            progress_hook({"status": "finished"})
+
+        out_path = target_dir / f"tiktok-slideshow-{uuid.uuid4().hex[:8]}.mp4"
+        cmd = [_ffmpeg_binary(), "-y", "-hide_banner", "-loglevel", "error"]
+        for img in images:
+            cmd += ["-loop", "1", "-t", str(TIKTOK_SLIDE_SECONDS), "-i", str(img)]
+        if audios:
+            cmd += ["-i", str(audios[0])]
+        n = len(images)
+        parts = [
+            f"[{i}:v]scale=1080:1920:force_original_aspect_ratio=decrease,"
+            f"pad=1080:1920:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30,format=yuv420p[v{i}]"
+            for i in range(n)
+        ]
+        parts.append("".join(f"[v{i}]" for i in range(n)) + f"concat=n={n}:v=1:a=0[v]")
+        cmd += ["-filter_complex", ";".join(parts), "-map", "[v]"]
+        if audios:
+            # apad + -shortest: audio is padded/cut to the exact video length.
+            cmd += ["-map", f"{n}:a", "-af", "apad", "-c:a", "aac", "-b:a", "192k", "-shortest"]
+        cmd += ["-c:v", "libx264", "-preset", "veryfast", "-movflags", "+faststart", str(out_path)]
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+        if proc.returncode != 0 or not out_path.exists() or out_path.stat().st_size == 0:
+            return {"success": False, "error": f"Slideshow render failed: {proc.stderr.strip()[-300:]}"}
+        return {"success": True, "file_path": str(out_path), "title": "TikTok slideshow", "has_audio": bool(audios)}
+    except Exception as e:
+        logger.error(f"TikTok slideshow failed: {e}")
+        return {"success": False, "error": f"TikTok slideshow failed: {e}"}
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
 
 
 def fetch_xhs_image_bytes(image_url, max_bytes=XHS_IMAGE_MAX_BYTES):
