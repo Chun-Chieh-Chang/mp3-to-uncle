@@ -564,3 +564,17 @@ Create a YouTube Downloader focusing on MP3 conversion with multiple quality opt
 - CAPA: prefer m4a audio and re-encode merged audio to AAC; add gallery-dl fallback (download_tiktok_slideshow) that renders images+music into MP4 via ffmpeg.
 - Verified: offline render with mocked gallery-dl gives h264+AAC, 1080x1920, 9s for 3 images. NOT verified: real TikTok network fetch, real YouTube silent-audio fix.
 
+## [2026-12-03] Rebuild Portable `AudioStudio.exe` (`1ead063`) with Lean `FFmpeg 8.1.1-essentials`
+
+### Requirement
+- Sync `.venv` dependencies (`requirements.txt` + `pyinstaller`) and rebuild Windows portable `dist/AudioStudio.exe` from current `main` (`1ead063`: Xiaohongshu image note gallery/ZIP + TikTok photo slideshow via `gallery-dl` + AAC MP4 audio fix) without inflating executable size.
+
+### Root Cause Analysis (RCA) & CAPA
+1. Initial build bundled local WinGet `FFmpeg 8.1.1-full_build` (`~217 MB` each for `ffmpeg.exe`/`ffprobe.exe`), bloating `dist/AudioStudio.exe` to `199,069,779` bytes (`189.8 MB`) because `gyan.dev` `essentials` CDN throttled at ~150 KB/s.
+2. Extracted the clean `ffmpeg version 8.1.1-essentials_build-www.gyan.dev` `bin/ffmpeg.exe` (`101,457,920` bytes) and `bin/ffprobe.exe` (`101,251,072` bytes) from the existing Desktop executable into git-ignored `bin/` and rebuilt `dist/AudioStudio.exe` (`--add-binary` only those two binaries, excluding `bin/cloudflared.exe`).
+3. Rebuilt `dist/AudioStudio.exe` down to `99,998,204` bytes (`~95.4 MB`, SHA256 `bfb396b6633dd55a177feee4bd02ee5afde75f903990084ebe1981376e07642e`) and generated `dist/AudioStudio.exe.sha256`, cleaning temporary `build/` and `AudioStudio.spec`.
+
+### Verification (PDCA Check)
+- Archive inspection (`CArchiveReader`): `EXE_ARCHIVE_TOC_OK toc_entries=517 pyz_entries=2220` confirmed `bin/ffmpeg.exe`, `bin/ffprobe.exe`, `yt_dlp_ejs` (`core.min.js`, `lib.min.js`), and `gallery_dl` are bundled without `cloudflared.exe`.
+- Live smoke test (`dist/AudioStudio.exe` on `127.0.0.1:5099`): `EXE_LIVE_SMOKE_TEST_OK` verified `/api/health` (`status: "ok"`, `ffmpeg: true`, `js_runtimes: ["node"]`, `mode: "local"`, `yt_dlp_version: "2026.11.23"`), `/` (`imageGallerySection`, `imageGalleryGrid`), `/bridge`, and `/sw.js` (`audiostudio-v9`).
+
